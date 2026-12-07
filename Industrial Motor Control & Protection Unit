@@ -1,0 +1,197 @@
+#include <xc.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#pragma config FOSC = HS, WDTE = OFF, PWRTE = ON, BOREN = ON
+#pragma config LVP = OFF, CPD = OFF, WRT = OFF, CP = OFF
+
+#define _XTAL_FREQ 20000000UL
+
+/* ---------- pins ---------- */
+#define ESTOP_PIN   PORTBbits.RB0
+#define BTN_START   PORTBbits.RB1
+#define BTN_STOP    PORTBbits.RB2
+#define DIR_SW      PORTBbits.RB3
+#define LED_RUN     PORTDbits.RD0
+#define LED_FAULT   PORTDbits.RD1
+#define BUZZER      PORTDbits.RD2
+#define IN1         PORTCbits.RC3
+#define IN2         PORTCbits.RC4
+#define RELAY       PORTCbits.RC5
+
+/* ---------- thresholds (tune for your sensor scaling) ---------- */
+#define ADC_CURRENT_LIMIT   700     /* 10-bit counts: ~3.4 V on 5 V ref */
+#define ADC_TEMP_LIMIT      123     /* LM35 = 10 mV/C -> 60 C = 0.6 V = ~123 counts */
+#define OC_TRIP_TICKS       30      /* 30 x 10 ms = 300 ms sustained overcurrent */
+#define SOFTSTART_TICKS     100     /* 1 s ignore inrush after start */
+#define RAMP_STEP           2       /* duty change per tick (0-255 scale) */
+
+typedef enum { ST_IDLE, ST_RUN, ST_FAULT } state_t;
+typedef enum { F_NONE = 0, F_ESTOP = 1, F_OVERCURRENT = 2, F_OVERTEMP = 4 } fault_t;
+
+volatile uint8_t  tick10ms   = 0;     /* set by Timer0 ISR */
+volatile uint8_t  estop_flag = 0;     /* set by INT0 ISR   */
+volatile uint8_t  rx_cmd     = 0;     /* set by UART RX ISR */
+
+static state_t  state  = ST_IDLE;
+static uint8_t  fault  = F_NONE;
+static uint16_t adc_speed, adc_curr, adc_temp;
+static uint8_t  duty_target = 0, duty_now = 0;
+static uint8_t  oc_count = 0, soft_count = 0, tele_count = 0;
+
+/* ---------- UART ---------- */
+void uart_init(void) {
+    TRISC6 = 0; TRISC7 = 1;
+    SPBRG = 129;            /* 9600 baud @ 20 MHz, BRGH=1 */
+    TXSTA = 0x24;           /* TXEN, BRGH */
+    RCSTA = 0x90;           /* SPEN, CREN */
+    RCIE = 1;
+}
+void putch(char c) { while (!TXIF); TXREG = c; }   /* printf hook */
+
+/* ---------- ADC ---------- */
+void adc_init(void) {
+    ADCON1 = 0x82;          /* right justified, AN0-AN4 analog, Vref = VDD/VSS */
+    ADCON0 = 0x81;          /* Fosc/32, ADC on */
+}
+uint16_t adc_read(uint8_t ch) {
+    ADCON0 = (uint8_t)(0x81 | (ch << 3));
+    __delay_us(25);
+    GO_nDONE = 1;
+    while (GO_nDONE);
+    return (uint16_t)((ADRESH << 8) | ADRESL);
+}
+
+/* ---------- PWM ---------- */
+void pwm_init(void) {
+    TRISC2 = 0;
+    PR2 = 255;
+    CCP1CON = 0x0C;        /* PWM mode */
+    T2CON = 0x06;          /* Timer2 on, prescaler 16 -> ~4.88 kHz */
+    CCPR1L = 0;
+}
+void pwm_set(uint8_t duty) {      /* 0..255 -> ~10-bit resolution */
+    CCPR1L = duty;
+}
+
+/* ---------- Timer0 : 10 ms tick ---------- */
+void timer0_init(void) {
+    OPTION_REGbits.T0CS = 0;
+    OPTION_REGbits.PSA  = 0;
+    OPTION_REGbits.PS   = 7;        /* 1:256 */
+    TMR0 = 61;                      /* 20MHz/4/256 = 19531 Hz; 195 counts = 10 ms */
+    T0IE = 1;
+}
+
+/* ---------- ISR ---------- */
+void __interrupt() isr(void) {
+    if (T0IF) {
+        T0IF = 0;
+        TMR0 = 61;
+        tick10ms = 1;
+    }
+    if (INTF) {                     /* E-STOP, hardware level response */
+        INTF = 0;
+        RELAY = 0; IN1 = 0; IN2 = 0; CCPR1L = 0;   /* cut power immediately */
+        estop_flag = 1;
+    }
+    if (RCIF) {
+        rx_cmd = RCREG;             /* reading clears RCIF */
+        if (OERR) { CREN = 0; CREN = 1; }
+    }
+}
+
+/* ---------- motor helpers ---------- */
+void motor_stop(void) {
+    duty_target = 0; duty_now = 0; pwm_set(0);
+    IN1 = 0; IN2 = 0; RELAY = 0;
+    LED_RUN = 0;
+}
+void motor_start(void) {
+    if (DIR_SW) { IN1 = 1; IN2 = 0; } else { IN1 = 0; IN2 = 1; }
+    RELAY = 1;
+    duty_now = 0; soft_count = SOFTSTART_TICKS; oc_count = 0;
+    LED_RUN = 1; LED_FAULT = 0; BUZZER = 0;
+    state = ST_RUN;
+}
+void trip(uint8_t f) {
+    motor_stop();
+    fault |= f;
+    state = ST_FAULT;
+    LED_FAULT = 1; BUZZER = 1;
+    printf("\r\n*** FAULT TRIP: %s%s%s ***\r\n",
+           (fault & F_ESTOP)       ? "E-STOP " : "",
+           (fault & F_OVERCURRENT) ? "OVERCURRENT " : "",
+           (fault & F_OVERTEMP)    ? "OVERTEMP " : "");
+}
+
+/* ---------- 10 ms control task ---------- */
+void control_task(void) {
+    adc_speed = adc_read(0);
+    adc_curr  = adc_read(1);
+    adc_temp  = adc_read(2);
+
+    if (estop_flag) { estop_flag = 0; trip(F_ESTOP); return; }
+
+    if (state == ST_RUN) {
+        /* over-temperature */
+        if (adc_temp > ADC_TEMP_LIMIT) { trip(F_OVERTEMP); return; }
+
+        /* overcurrent with inrush blanking + time delay (I^2t-lite) */
+        if (soft_count) soft_count--;
+        else if (adc_curr > ADC_CURRENT_LIMIT) {
+            if (++oc_count >= OC_TRIP_TICKS) { trip(F_OVERCURRENT); return; }
+        } else if (oc_count) oc_count--;
+
+        /* speed command with ramp */
+        duty_target = (uint8_t)(adc_speed >> 2);
+        if (duty_now < duty_target)      duty_now = (duty_target - duty_now > RAMP_STEP) ? duty_now + RAMP_STEP : duty_target;
+        else if (duty_now > duty_target) duty_now = (duty_now - duty_target > RAMP_STEP) ? duty_now - RAMP_STEP : duty_target;
+        pwm_set(duty_now);
+    }
+
+    /* buttons / UART commands */
+    if (state != ST_FAULT) {
+        if (!BTN_START || rx_cmd == 'S') { if (state == ST_IDLE) motor_start(); }
+        if (!BTN_STOP  || rx_cmd == 'X') { motor_stop(); state = ST_IDLE; }
+    } else {
+        /* reset only allowed when E-STOP released and temp is safe */
+        if ((!BTN_START || rx_cmd == 'R') && ESTOP_PIN && adc_temp < ADC_TEMP_LIMIT - 10) {
+            fault = F_NONE; LED_FAULT = 0; BUZZER = 0; state = ST_IDLE;
+            printf("\r\nFault cleared. System IDLE.\r\n");
+        }
+    }
+    rx_cmd = 0;
+
+    /* telemetry every 500 ms */
+    if (++tele_count >= 50) {
+        tele_count = 0;
+        uint16_t temp_c = (uint16_t)(((uint32_t)adc_temp * 500UL) / 1023UL);   /* LM35: 10 mV/C */
+        uint16_t i_mA   = (uint16_t)(((uint32_t)adc_curr * 5000UL) / 1023UL);  /* scale per sensor */
+        printf("ST:%s DUTY:%u%% I:%umV T:%uC\r\n",
+               state == ST_RUN ? "RUN" : (state == ST_IDLE ? "IDLE" : "FAULT"),
+               (unsigned)((duty_now * 100UL) / 255UL), i_mA, temp_c);
+    }
+}
+
+void main(void) {
+    TRISA = 0xFF;                       /* analog inputs */
+    TRISB = 0xFF;                       /* buttons, INT0 */
+    TRISD = 0x00; PORTD = 0;
+    TRISC = 0b10000000;                 /* RC7 RX in, rest out */
+    PORTC = 0;
+    OPTION_REGbits.nRBPU = 0;           /* PORTB weak pull-ups on */
+
+    adc_init(); pwm_init(); uart_init(); timer0_init();
+
+    INTEDG = 0;                         /* INT0 falling edge */
+    INTE = 1;
+    PEIE = 1; GIE = 1;
+
+    printf("\r\nIndustrial Motor Control & Protection Unit v1.0\r\n");
+    printf("Cmds: S=start X=stop R=reset\r\n");
+
+    while (1) {
+        if (tick10ms) { tick10ms = 0; control_task(); }
+    }
+}
